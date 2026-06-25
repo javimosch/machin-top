@@ -1,0 +1,312 @@
+// machin-top — live system dashboard in machin (MFL).
+// Single native binary, no dependencies.
+//
+// Shows real-time system metrics: CPU, memory, uptime, load average.
+// Refreshes every 2 seconds.
+//
+// Usage:
+//   machin-top                    # live dashboard
+//   machin-top --once             # single snapshot
+//
+// Note: per-process data from /proc/[pid]/stat is unavailable because
+// those proc files report stat() size 0. System-level metrics work.
+
+// ---- ANSI helpers ----
+
+func esc() (s) { s = bytes_str(from_hex("1b")) }
+func home() (s) { s = esc() + "[H" }
+func hide() (s) { s = esc() + "[?25l" }
+func show() (s) { s = esc() + "[?25h" }
+func clr() (s) { s = esc() + "[2J" }
+func col(n) (s) { s = esc() + "[" + str(n) + "m" }
+func rst() (s) { s = esc() + "[0m" }
+func bold() (s) { s = esc() + "[1m" }
+
+// ---- /proc reading helpers ----
+
+func read_cpu() (total, idle) {
+    data := read_file("/proc/stat")
+    line := ""
+    if len(data) > 0 {
+        nl := index(data, "\n")
+        if nl > 0 {
+            line = substr(data, 0, nl)
+        }
+    }
+    parts := split(line, " ")
+    pi := 0
+    found := 0
+    user := 0
+    nice := 0
+    system := 0
+    idle_val := 0
+    while pi < len(parts) && found < 5 {
+        p := parts[pi]
+        if len(p) > 0 {
+            if found == 0 {
+                // "cpu"
+            } else if found == 1 {
+                user = parse_int(p)
+            } else if found == 2 {
+                nice = parse_int(p)
+            } else if found == 3 {
+                system = parse_int(p)
+            } else if found == 4 {
+                idle_val = parse_int(p)
+            }
+            found = found + 1
+        }
+        pi = pi + 1
+    }
+    total = user + nice + system + idle_val
+    idle = idle_val
+}
+
+func read_meminfo() (total_kb, avail_kb) {
+    data := read_file("/proc/meminfo")
+    total_kb = 0
+    avail_kb = 0
+    lines := split(data, "\n")
+    i := 0
+    while i < len(lines) {
+        line := lines[i]
+        if has_prefix(line, "MemTotal:") {
+            parts := split(line, " ")
+            j := 0
+            n := len(parts)
+            found_val := false
+            while j < n && found_val == false {
+                p := parts[j]
+                if len(p) > 0 && has_prefix(p, "MemTotal:") == false {
+                    v := parse_int(p)
+                    if v > 0 {
+                        total_kb = v
+                        found_val = true
+                    }
+                }
+                j = j + 1
+            }
+        } else if has_prefix(line, "MemAvailable:") {
+            parts := split(line, " ")
+            j := 0
+            n := len(parts)
+            found_val := false
+            while j < n && found_val == false {
+                p := parts[j]
+                if len(p) > 0 && has_prefix(p, "MemAvailable:") == false {
+                    v := parse_int(p)
+                    if v > 0 {
+                        avail_kb = v
+                        found_val = true
+                    }
+                }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+}
+
+func read_uptime() (seconds) {
+    data := read_file("/proc/uptime")
+    space := index(data, " ")
+    if space > 0 {
+        seconds_str := substr(data, 0, space)
+        seconds = parse_int(seconds_str)
+    }
+}
+
+func read_loadavg() (s) {
+    data := read_file("/proc/loadavg")
+    nl := index(data, "\n")
+    if nl > 0 {
+        s = substr(data, 0, nl)
+    } else {
+        s = data
+    }
+}
+
+func read_hostname() (s) {
+    data := read_file("/etc/hostname")
+    s = trim(data)
+}
+
+// ---- formatting ----
+
+func format_mem(kb) (s) {
+    if kb > 1048576 {
+        gb := kb / 1048576
+        remainder := (kb % 1048576) * 10 / 1048576
+        s = str(gb) + "." + str(remainder) + " GB"
+    } else if kb > 1024 {
+        mb := kb / 1024
+        remainder := (kb % 1024) * 10 / 1024
+        s = str(mb) + "." + str(remainder) + " MB"
+    } else {
+        s = str(kb) + " KB"
+    }
+}
+
+func format_time(seconds) (s) {
+    days := seconds / 86400
+    hours := (seconds % 86400) / 3600
+    mins := (seconds % 3600) / 60
+    if days > 0 {
+        s = str(days) + "d " + str(hours) + "h " + str(mins) + "m"
+    } else if hours > 0 {
+        s = str(hours) + "h " + str(mins) + "m"
+    } else {
+        s = str(mins) + "m"
+    }
+}
+
+func bar(pct, width) (s) {
+    filled := pct * width / 100
+    if filled > width { filled = width }
+    if filled < 0 { filled = 0 }
+    s = col(42)  // green bg
+    i := 0
+    while i < filled {
+        s = s + " "
+        i = i + 1
+    }
+    s = s + rst()
+    i = filled
+    while i < width {
+        s = s + " "
+        i = i + 1
+    }
+}
+
+// ---- rendering ----
+
+func render(cpu_pct, mem_pct, total_mem, used_mem, uptime_str, load, hostname, once) {
+    out := home() + hide()
+
+    // Header
+    out = out + bold() + col(92) + " machin-top" + rst()
+    out = out + col(90) + " — " + hostname + rst() + "\n"
+    out = out + col(90) + " " + rep("-", 46) + rst() + "\n"
+
+    // Info line
+    out = out + "  Uptime: " + bold() + uptime_str + rst()
+    out = out + "  |  Load: " + bold() + load + rst() + "\n\n"
+
+    // CPU bar
+    cpu_color := 92
+    if cpu_pct > 80 { cpu_color = 91 }
+    else if cpu_pct > 50 { cpu_color = 93 }
+    out = out + "  CPU  " + col(cpu_color) + bold() + pad(str(cpu_pct), 3) + "%" + rst()
+    out = out + "  " + bar(cpu_pct, 20) + "\n"
+
+    // Memory bar
+    mem_color := 94
+    if mem_pct > 80 { mem_color = 91 }
+    else if mem_pct > 50 { mem_color = 93 }
+    out = out + "  MEM  " + col(mem_color) + bold() + pad(str(mem_pct), 3) + "%" + rst()
+    out = out + "  " + bar(mem_pct, 20)
+    out = out + "  " + col(90) + format_mem(used_mem) + " / " + format_mem(total_mem) + rst() + "\n\n"
+
+    // Divider
+    out = out + col(90) + " " + rep("-", 46) + rst() + "\n"
+
+    print(out)
+    flush()
+}
+
+func pad(s, w) (out) {
+    out = s
+    i := len(s)
+    while i < w {
+        out = " " + out
+        i = i + 1
+    }
+}
+
+func rep(ch, n) (s) {
+    s = ""
+    i := 0
+    while i < n {
+        s = s + ch
+        i = i + 1
+    }
+}
+
+// ---- main ----
+
+func main() {
+    once := false
+
+    a := args()
+    i := 1
+    n := len(a)
+    while i < n {
+        arg := a[i]
+        if arg == "--once" {
+            once = true
+        } else if arg == "-h" || arg == "--help" {
+            println("machin-top — live system dashboard")
+            println("")
+            println("Usage: machin-top [--once]")
+            println("")
+            println("  --once     single snapshot, no live refresh")
+            println("  -h         show this help")
+            exit(0)
+        }
+        i = i + 1
+    }
+
+    hostname := read_hostname()
+
+    if once == false {
+        raw_mode(1)
+    }
+
+    // First CPU reading for delta calculation
+    prev_total, prev_idle := read_cpu()
+
+    running := true
+    while running {
+        total_mem, avail_mem := read_meminfo()
+        uptime_secs := read_uptime()
+        load := read_loadavg()
+
+        // CPU delta
+        curr_total, curr_idle := read_cpu()
+        delta_total := curr_total - prev_total
+        delta_idle := curr_idle - prev_idle
+        cpu_pct := 0
+        if delta_total > 0 {
+            cpu_pct = (delta_total - delta_idle) * 100 / delta_total
+        }
+        prev_total = curr_total
+        prev_idle = curr_idle
+
+        used_mem := total_mem - avail_mem
+        mem_pct := 0
+        if total_mem > 0 {
+            mem_pct = used_mem * 100 / total_mem
+        }
+
+        render(cpu_pct, mem_pct, total_mem, used_mem, format_time(uptime_secs), load, hostname, once)
+
+        if once {
+            running = false
+            break
+        }
+
+        print(col(90) + "  q to quit" + rst() + "\n")
+        flush()
+
+        k := read_key()
+        if k == "q" { running = false }
+
+        sleep(2000)
+    }
+
+    if once == false {
+        raw_mode(0)
+    }
+    print(show())
+    print(clr() + home())
+}
